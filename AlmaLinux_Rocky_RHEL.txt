@@ -1,0 +1,161 @@
+sudo bash << 'EOF'
+set -uo pipefail
+KEEP_USER="${SUDO_USER:-root}"
+trap 'p=$(jobs -p); [[ -n "$p" ]] && kill $p 2>/dev/null || true; rm -f /zero.*' EXIT
+
+echo "[1/4] Проверка системного минимума RHEL/AlmaLinux/Rocky..."
+PROTECT_RE='^(basesystem|filesystem|setup|glibc|bash|coreutils|util-linux|findutils|grep|sed|gawk|tar|gzip|dnf|dnf5|yum|rpm|sudo|shadow-utils|passwd|pam|systemd|systemd-udev|dbus|dbus-broker|kmod|dracut|grub2|grubby|shim|efibootmgr|e2fsprogs|xfsprogs|btrfs-progs|dosfstools|openssh|openssh-server|openssh-clients|NetworkManager|iproute|iputils|dhcp-client|cloud-init|cloud-utils-growpart|qemu-guest-agent|open-vm-tools|ca-certificates|crypto-policies|selinux-policy|policycoreutils|firewalld|nftables|iptables|kernel|almalinux-release|rocky-release|centos-stream-release|redhat-release|oraclelinux-release)'
+
+mapfile -t EXTRA_PKGS < <(
+  dnf -q repoquery --userinstalled --qf '%{name}\n' 2>/dev/null \
+  | sort -u | grep -Ev "$PROTECT_RE" || true
+)
+
+if (( ${#EXTRA_PKGS[@]} > 0 )); then
+  SIM="$(dnf remove --assumeno "${EXTRA_PKGS[@]}" 2>&1 || true)"
+  for c in openssh-server systemd bash iproute NetworkManager kernel-core; do
+    if printf '%s\n' "$SIM" | grep -Eq "^[[:space:]]+${c}[[:space:]]"; then
+      echo "СТОП: удаление задело критичный пакет $c. Прервано, ничего не удалено."
+      exit 1
+    fi
+  done
+fi
+
+echo "[2/4] Параллельный снос программ, Docker/Podman, пользователей и файлов..."
+if command -v docker >/dev/null 2>&1; then
+  docker ps -q | xargs -r docker kill >/dev/null 2>&1 || true
+  systemctl stop docker docker.socket containerd 2>/dev/null || true
+fi
+command -v podman >/dev/null 2>&1 && { podman kill -a >/dev/null 2>&1 || true; }
+
+if command -v firewall-cmd >/dev/null 2>&1 && systemctl is-active --quiet firewalld; then
+  rm -rf /etc/firewalld/zones/* /etc/firewalld/services/* /etc/firewalld/direct.xml 2>/dev/null || true
+  firewall-cmd --reload >/dev/null 2>&1 || true
+fi
+for ipt in iptables ip6tables; do
+  command -v "$ipt" >/dev/null 2>&1 && { "$ipt" -P INPUT ACCEPT; "$ipt" -P FORWARD ACCEPT; "$ipt" -P OUTPUT ACCEPT; "$ipt" -F; "$ipt" -X; "$ipt" -t nat -F 2>/dev/null || true; "$ipt" -t mangle -F 2>/dev/null || true; }
+done
+command -v nft >/dev/null 2>&1 && ! systemctl is-active --quiet firewalld && nft flush ruleset 2>/dev/null || true
+
+(
+  find /etc/yum.repos.d -maxdepth 1 -type f \
+    ! -name 'almalinux*.repo' ! -name 'rocky*.repo' ! -name 'centos*.repo' \
+    ! -name 'redhat*.repo' ! -name 'rhel*.repo' ! -name 'oracle*.repo' -delete 2>/dev/null || true
+  if (( ${#EXTRA_PKGS[@]} > 0 )); then
+    dnf remove -y --noautoremove "${EXTRA_PKGS[@]}" >/dev/null 2>&1 || true
+  fi
+  dnf autoremove -y >/dev/null 2>&1 || true
+  dnf clean all >/dev/null 2>&1 || true
+) &
+
+(
+  rm -rf /var/lib/docker /var/lib/containerd /var/lib/containers /var/lib/flatpak \
+    /usr/local/bin/* /usr/local/sbin/* /usr/local/lib/* /usr/local/lib64/* /usr/local/share/* /usr/local/etc/* /usr/local/src/* /usr/local/include/* \
+    /opt/* /srv/* /var/www/* /mnt/* /media/* /var/backups/* /var/spool/mail/* /var/crash/* \
+    /var/spool/cron/* /var/spool/at/* /etc/rc.d/rc.local 2>/dev/null || true
+) &
+
+(
+  while IFS=: read -r u _ uid _; do
+    if (( uid >= 1000 && uid <= 60000 )) && [[ "$u" != "$KEEP_USER" ]]; then
+      pkill -9 -u "$u" 2>/dev/null || true
+      userdel -rf "$u" 2>/dev/null || true
+    fi
+  done < /etc/passwd
+  find /root -mindepth 1 -maxdepth 1 ! -name '.ssh' -exec rm -rf {} +
+  cp -a /etc/skel/.bash* /root/ 2>/dev/null || true
+  if [[ "$KEEP_USER" != "root" && -d "/home/$KEEP_USER" ]]; then
+    owner="$(stat -c '%u:%g' "/home/$KEEP_USER")"
+    find "/home/$KEEP_USER" -mindepth 1 -maxdepth 1 ! -name '.ssh' -exec rm -rf {} +
+    cp -a /etc/skel/.bash* "/home/$KEEP_USER/" 2>/dev/null || true
+    chown "$owner" "/home/$KEEP_USER"/.bash* 2>/dev/null || true
+  fi
+  for d in /home/*; do
+    [[ -d "$d" && "$(basename "$d")" != "$KEEP_USER" ]] && rm -rf "$d"
+  done
+) &
+
+wait
+
+echo "[3/4] Параллельная зачистка хвостов, конфигов и логов..."
+(
+  for f in /etc/systemd/system/*.service /etc/systemd/system/*.timer /etc/systemd/system/*.socket; do
+    [[ -f "$f" && ! -L "$f" ]] || continue
+    [[ "$(basename "$f")" == *ssh* || "$(basename "$f")" == *net* || "$(basename "$f")" == *Network* ]] && continue
+    rpm -qf "$f" >/dev/null 2>&1 || rm -f "$f"
+  done
+  for dir in /etc/cron.d /etc/profile.d /etc/sysctl.d; do
+    [[ -d "$dir" ]] || continue
+    for f in "$dir"/*; do
+      [[ -f "$f" && ! -L "$f" ]] || continue
+      rpm -qf "$f" >/dev/null 2>&1 || rm -f "$f"
+    done
+  done
+  systemctl daemon-reload
+) &
+
+(
+  rm -rf /var/lib/mysql /var/lib/pgsql /var/lib/redis /var/lib/mongo /var/lib/nginx /var/lib/httpd \
+    /tmp/* /tmp/.[!.]* /var/tmp/* /var/tmp/.[!.]* /var/cache/dnf/* \
+    /root/.*_history /home/*/.*_history 2>/dev/null || true
+) &
+
+(
+  journalctl --rotate 2>/dev/null || true
+  journalctl --vacuum-time=1s 2>/dev/null || true
+  find /var/log -type f \( -name "*.gz" -o -name "*.[0-9]" -o -name "*.old" -o -name "*-20*" \) -delete
+  find /var/log -type f -exec truncate -s 0 {} +
+) &
+
+wait
+
+W=$(nproc 2>/dev/null || echo 2)
+(( W < 2 )) && W=2
+(( W > 4 )) && W=4
+echo "[4/4] Затирание свободного места нулями в $W потока..."
+
+SWAP_FILES=()
+while read -r sname stype; do
+  if [[ "$stype" == "file" && -f "$sname" ]]; then
+    ssize="$(stat -c '%s' "$sname")"
+    if swapoff "$sname" 2>/dev/null; then
+      rm -f "$sname"
+      SWAP_FILES+=("$sname:$ssize")
+    fi
+  fi
+done < <(swapon --show=NAME,TYPE --noheadings 2>/dev/null || true)
+
+PIDS=()
+for i in $(seq 1 "$W"); do
+  dd if=/dev/zero of="/zero.$i" bs=16M status=none 2>/dev/null &
+  PIDS+=($!)
+done
+
+while true; do
+  alive=0
+  for pid in "${PIDS[@]}"; do kill -0 "$pid" 2>/dev/null && alive=1; done
+  (( alive == 0 )) && break
+  printf "\rОсталось заполнить: %s   " "$(df -h --output=avail / | tail -1 | tr -d ' ')"
+  sleep 1
+done
+echo
+wait
+
+dd if=/dev/zero of=/zero.tail bs=1M status=none 2>/dev/null || true
+sync
+rm -f /zero.*
+sync
+fstrim -av 2>/dev/null || true
+
+for entry in "${SWAP_FILES[@]}"; do
+  sname="${entry%%:*}"; ssize="${entry##*:}"
+  if ! (fallocate -l "$ssize" "$sname" 2>/dev/null && chmod 600 "$sname" && mkswap "$sname" >/dev/null 2>&1 && swapon "$sname" 2>/dev/null); then
+    rm -f "$sname"
+    dd if=/dev/zero of="$sname" bs=1M count=$(( (ssize + 1048575) / 1048576 )) status=none || true
+    chmod 600 "$sname"
+    mkswap "$sname" >/dev/null 2>&1 && swapon "$sname" 2>/dev/null || true
+  fi
+done
+
+echo "ГОТОВО."
+EOF

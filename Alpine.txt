@@ -1,0 +1,110 @@
+( [ "$(id -u)" -eq 0 ] && sh || sudo sh ) << 'EOF'
+set -u
+KEEP_USER="${SUDO_USER:-root}"
+trap 'rm -f /zero.*' EXIT
+
+echo "[1/4] Проверка системного минимума Alpine Linux..."
+KEEP_PKGS="alpine-base alpine-baselayout alpine-conf busybox openrc musl apk-tools ca-certificates openssh openssh-server openssh-client openssh-sftp-server dropbear linux-virt linux-lts linux-edge syslinux grub grub-bios grub-efi e2fsprogs xfsprogs btrfs-progs dosfstools iproute2 dhcpcd ifupdown-ng cloud-init cloud-utils-growpart sudo doas qemu-guest-agent chrony tzdata"
+
+EXTRA_PKGS=""
+if [ -f /etc/apk/world ]; then
+  while IFS= read -r pkg; do
+    [ -z "$pkg" ] && continue
+    case " $KEEP_PKGS " in
+      *" $pkg "*) ;;
+      *) EXTRA_PKGS="$EXTRA_PKGS $pkg" ;;
+    esac
+  done < /etc/apk/world
+fi
+
+if [ -n "$EXTRA_PKGS" ]; then
+  SIM="$(apk del --simulate $EXTRA_PKGS 2>&1 || true)"
+  for c in openssh-server openssh busybox alpine-base openrc linux-virt linux-lts; do
+    if printf '%s\n' "$SIM" | grep -Eq "Purging ${c} "; then
+      echo "СТОП: очистка задела критичный пакет $c. Прервано, ничего не удалено."
+      exit 1
+    fi
+  done
+fi
+
+echo "[2/4] Параллельный снос программ, Docker, пользователей и файлов..."
+if command -v docker >/dev/null 2>&1; then
+  docker ps -q | xargs -r docker kill >/dev/null 2>&1 || true
+  rc-service docker stop 2>/dev/null || true
+  rc-service containerd stop 2>/dev/null || true
+fi
+
+for ipt in iptables ip6tables; do
+  command -v "$ipt" >/dev/null 2>&1 && { "$ipt" -P INPUT ACCEPT; "$ipt" -P FORWARD ACCEPT; "$ipt" -P OUTPUT ACCEPT; "$ipt" -F; "$ipt" -X; "$ipt" -t nat -F 2>/dev/null || true; }
+done
+command -v nft >/dev/null 2>&1 && nft flush ruleset 2>/dev/null || true
+
+(
+  [ -n "$EXTRA_PKGS" ] && apk del --purge $EXTRA_PKGS >/dev/null 2>&1 || true
+  apk cache clean >/dev/null 2>&1 || true
+  rm -rf /var/cache/apk/* 2>/dev/null || true
+) &
+
+(
+  rm -rf /var/lib/docker /var/lib/containerd /var/lib/containers \
+    /usr/local/bin/* /usr/local/sbin/* /usr/local/lib/* /usr/local/share/* \
+    /opt/* /srv/* /var/www/* /mnt/* /media/* /var/backups/* /var/mail/* \
+    /var/spool/cron/crontabs/* /etc/local.d/*.start /etc/local.d/*.stop 2>/dev/null || true
+) &
+
+(
+  while IFS=: read -r u _ uid _; do
+    if [ "$uid" -ge 1000 ] && [ "$uid" -le 60000 ] && [ "$u" != "$KEEP_USER" ]; then
+      pkill -9 -u "$u" 2>/dev/null || true
+      deluser --remove-home "$u" 2>/dev/null || true
+    fi
+  done < /etc/passwd
+  find /root -mindepth 1 -maxdepth 1 ! -name '.ssh' -exec rm -rf {} +
+  if [ "$KEEP_USER" != "root" ] && [ -d "/home/$KEEP_USER" ]; then
+    find "/home/$KEEP_USER" -mindepth 1 -maxdepth 1 ! -name '.ssh' -exec rm -rf {} +
+  fi
+  for d in /home/*; do
+    [ -d "$d" ] && [ "$(basename "$d")" != "$KEEP_USER" ] && rm -rf "$d"
+  done
+) &
+
+wait
+
+echo "[3/4] Параллельная зачистка хвостов и логов..."
+(
+  rm -rf /var/lib/mysql /var/lib/postgresql /var/lib/redis /var/lib/nginx \
+    /tmp/* /var/tmp/* /root/.ash_history /root/.bash_history /home/*/.ash_history /home/*/.bash_history 2>/dev/null || true
+) &
+
+(
+  find /var/log -type f \( -name "*.gz" -o -name "*.[0-9]" -o -name "*.old" \) -delete
+  find /var/log -type f -exec sh -c ': > "$1"' _ {} \;
+) &
+
+wait
+
+W=$(nproc 2>/dev/null || echo 2)
+[ "$W" -lt 2 ] && W=2
+[ "$W" -gt 4 ] && W=4
+echo "[4/4] Затирание свободного места нулями в $W потока..."
+
+i=1
+PIDS=""
+while [ "$i" -le "$W" ]; do
+  dd if=/dev/zero of="/zero.$i" bs=16M 2>/dev/null &
+  PIDS="$PIDS $!"
+  i=$((i + 1))
+done
+
+for pid in $PIDS; do
+  wait "$pid" 2>/dev/null || true
+done
+
+dd if=/dev/zero of=/zero.tail bs=1M 2>/dev/null || true
+sync
+rm -f /zero.*
+sync
+fstrim -av 2>/dev/null || true
+
+echo "ГОТОВО."
+EOF
